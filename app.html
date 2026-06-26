@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>doorbell app</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.0.1/mqttws31.min.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Roboto+Mono:wght@400;700&display=swap');
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Roboto Mono', monospace;
+            background: #ffffff;
+            color: #24292f;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+        }
+
+        .container {
+            width: 240px;
+            text-align: center;
+        }
+
+        h2 {
+            font-size: 1rem;
+            font-weight: 700;
+            margin-bottom: 2rem;
+            color: #24292f;
+        }
+
+        /* PIN display — four dot slots */
+        .pin-display {
+            display: flex;
+            justify-content: center;
+            gap: 0.75rem;
+            margin-bottom: 1.5rem;
+        }
+
+        .pin-dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            border: 1px solid #d0d7de;
+            background: #ffffff;
+            transition: background 0.1s;
+        }
+
+        .pin-dot.filled {
+            background: #24292f;
+            border-color: #24292f;
+        }
+
+        /* Numpad grid */
+        .numpad {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 0.6rem;
+            margin-bottom: 1rem;
+        }
+
+        .key {
+            aspect-ratio: 1;
+            border-radius: 50%;
+            border: 1px solid #d0d7de;
+            background: #ffffff;
+            color: #24292f;
+            font-family: 'Roboto Mono', monospace;
+            font-size: 1rem;
+            font-weight: 400;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            user-select: none;
+            touch-action: manipulation;
+        }
+
+        .key:hover {
+            border-color: #24292f;
+        }
+
+        .key:active {
+            background: #f6f8fa;
+        }
+
+        /* delete key — dark filled */
+        .key.del {
+            background: #24292f;
+            border-color: #24292f;
+            color: #ffffff;
+            font-size: 1.75rem;
+        }
+
+        .key.del:hover {
+            background: #1c2128;
+        }
+
+        /* submit key — filled */
+        .key.submit {
+            background: #24292f;
+            border-color: #24292f;
+            color: #ffffff;
+            font-weight: 700;
+        }
+
+        .key.submit:hover {
+            background: #1c2128;
+        }
+
+        .key.submit:disabled {
+            background: #d0d7de;
+            border-color: #d0d7de;
+            cursor: not-allowed;
+        }
+
+        /* empty placeholder cell */
+        .key.empty {
+            border: none;
+            cursor: default;
+            pointer-events: none;
+        }
+
+        .status {
+            font-size: 0.8rem;
+            color: #6e7781;
+            min-height: 1.2rem;
+        }
+
+    </style>
+</head>
+
+<body>
+
+    <div class="container">
+        <h2>doorbell</h2>
+
+        <!-- PIN dot display -->
+        <div class="pin-display">
+            <div class="pin-dot" id="dot0"></div>
+            <div class="pin-dot" id="dot1"></div>
+            <div class="pin-dot" id="dot2"></div>
+            <div class="pin-dot" id="dot3"></div>
+        </div>
+
+        <!-- Numpad -->
+        <div class="numpad">
+            <button class="key" onclick="pressKey('1')">1</button>
+            <button class="key" onclick="pressKey('2')">2</button>
+            <button class="key" onclick="pressKey('3')">3</button>
+            <button class="key" onclick="pressKey('4')">4</button>
+            <button class="key" onclick="pressKey('5')">5</button>
+            <button class="key" onclick="pressKey('6')">6</button>
+            <button class="key" onclick="pressKey('7')">7</button>
+            <button class="key" onclick="pressKey('8')">8</button>
+            <button class="key" onclick="pressKey('9')">9</button>
+            <button class="key empty" tabindex="-1"></button>
+            <button class="key" onclick="pressKey('0')">0</button>
+            <button class="key del" onclick="deleteLast()">⌫</button>
+        </div>
+
+        <div id="statusMessage" class="status">connecting to system...</div>
+    </div>
+
+    <script>
+        // --- configuration ---
+        const CORRECT_PIN = "YOUR_PIN";
+        const MQTT_SERVER = "xxxx.s1.eu.hivemq.cloud";
+        const MQTT_PORT = 8884;
+        const MQTT_USER = "YOUR_MQTT_USER";
+        const MQTT_PASS = "YOUR_MQTT_PASSWORD";
+        const MQTT_TOPIC_APP = "your/command/topic";
+        const MQTT_TOPIC_STATUS = "your/status/topic";
+
+        let mqttClient;
+        let timeoutTimer;
+        let currentPin = "";
+        const PIN_LENGTH = 4;
+
+        // --- PIN display ---
+        function updateDisplay() {
+            for (let i = 0; i < PIN_LENGTH; i++) {
+                const dot = document.getElementById("dot" + i);
+                dot.classList.toggle("filled", i < currentPin.length);
+            }
+        }
+
+        function pressKey(digit) {
+            if (currentPin.length >= PIN_LENGTH) return;
+            currentPin += digit;
+            updateDisplay();
+            if (currentPin.length === PIN_LENGTH) {
+                checkPinAndRing();
+            }
+        }
+
+        function deleteLast() {
+            if (currentPin.length === 0) return;
+            currentPin = currentPin.slice(0, -1);
+            updateDisplay();
+        }
+
+        // --- MQTT ---
+        function connectMQTT() {
+            const clientId = "WebClient-" + Math.random().toString(16).substring(2, 10);
+            mqttClient = new Paho.MQTT.Client(MQTT_SERVER, MQTT_PORT, clientId);
+
+            mqttClient.onMessageArrived = onMessageArrived;
+
+            const options = {
+                useSSL: true,
+                userName: MQTT_USER,
+                password: MQTT_PASS,
+                onSuccess: onConnect,
+                onFailure: onFailure
+            };
+
+            mqttClient.connect(options);
+        }
+
+        function onConnect() {
+            mqttClient.subscribe(MQTT_TOPIC_STATUS);
+
+            const statusMsg = document.getElementById("statusMessage");
+            statusMsg.innerText = "system ready. enter PIN.";
+            statusMsg.style.color = "#2da44e";
+        }
+
+        function onFailure(error) {
+            const statusMsg = document.getElementById("statusMessage");
+            statusMsg.innerText = "connection error! please refresh.";
+            statusMsg.style.color = "#cf222e";
+        }
+
+        function checkPinAndRing() {
+            const statusMsg = document.getElementById("statusMessage");
+
+            if (currentPin === CORRECT_PIN) {
+                let message = new Paho.MQTT.Message("RING");
+                message.destinationName = MQTT_TOPIC_APP;
+                mqttClient.send(message);
+
+                statusMsg.innerText = "ringing... waiting for device.";
+                statusMsg.style.color = "#d97706";
+                setKeysDisabled(true);
+
+                timeoutTimer = setTimeout(() => {
+                    statusMsg.innerText = "error: device not responding.";
+                    statusMsg.style.color = "#cf222e";
+                    resetUI();
+                }, 5000);
+
+            } else {
+                statusMsg.innerText = "invalid PIN. please try again.";
+                statusMsg.style.color = "#cf222e";
+                currentPin = "";
+                updateDisplay();
+            }
+        }
+
+        function onMessageArrived(message) {
+            if (message.destinationName === MQTT_TOPIC_STATUS && message.payloadString === "SUCCESS") {
+                clearTimeout(timeoutTimer);
+
+                const statusMsg = document.getElementById("statusMessage");
+                statusMsg.innerText = "bell successfully rung.";
+                statusMsg.style.color = "#2da44e";
+
+                setTimeout(() => {
+                    statusMsg.innerText = "system ready. enter PIN.";
+                    statusMsg.style.color = "#2da44e";
+                    resetUI();
+                }, 3000);
+            }
+        }
+
+        function setKeysDisabled(disabled) {
+            document.querySelectorAll(".key").forEach(k => k.disabled = disabled);
+        }
+
+        function resetUI() {
+            currentPin = "";
+            updateDisplay();
+            setKeysDisabled(false);
+        }
+
+        window.onload = connectMQTT;
+    </script>
+</body>
+
+</html>
